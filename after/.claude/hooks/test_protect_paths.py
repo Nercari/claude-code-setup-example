@@ -1,55 +1,210 @@
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 HOOK = Path(__file__).with_name("protect_paths.py")
 
+# Bash commands that would change a protected path.
+BLOCKED_COMMANDS = [
+    # redirects
+    "echo x > migrations/001_init.sql",
+    "echo x >> migrations/001_init.sql",
+    "echo x >| migrations/001_init.sql",
+    "make 2> migrations/001_init.sql",
+    "make &> ./migrations/001_init.sql",
+    "echo x >migrations/001_init.sql",
+    'echo x > "migrations/001_init.sql"',
+    "printf 'K=v' > .env",
+    "echo K=v >> .env.production",
+    "cat > .env <<'EOF'\nK=v\nEOF",
+    "cat > migrations/001_init.sql <<EOF\nCREATE TABLE t (id INT);\nEOF",
+    "{ echo a; echo b; } > migrations/001_init.sql",
+    "for i in 1 2; do echo $i; done > migrations/001_init.sql",
+    # commands that write, move or delete
+    "echo x | tee migrations/001_init.sql",
+    "echo x | sudo tee -a .env",
+    "sed -i 's/a/b/' migrations/001_init.sql",
+    "sed -i.bak -e 's/a/b/' migrations/001_init.sql",
+    "sed -i '' 's/a/b/' migrations/001_init.sql",
+    "sed -n -E --in-place 's/a/b/' migrations/001_init.sql",
+    "perl -pi -e 's/a/b/' migrations/001_init.sql",
+    "awk -i inplace '{print}' migrations/001_init.sql",
+    "rm migrations/001_init.sql",
+    "rm -f migrations/*.sql",
+    "rm -r migrations",
+    "rm -r .",
+    "/bin/rm migrations/001_init.sql",
+    "mv migrations/001_init.sql /tmp/old.sql",
+    "mv notes.sql migrations/001_init.sql",
+    "mv migrations old_migrations",
+    "cp notes.sql migrations/001_init.sql",
+    "cp 001_init.sql migrations/",
+    "cp -t migrations 001_init.sql",
+    "cp notes.sql migrations/001_init.sql 2>/dev/null",
+    "cp .env.example .env",
+    "rsync -a other/ migrations/",
+    "ln -sf notes.sql migrations/001_init.sql",
+    "ln migrations/001_init.sql alias.sql",
+    "touch .env",
+    "truncate -s 0 migrations/001_init.sql",
+    "dd if=notes.sql of=migrations/001_init.sql",
+    "sort notes.sql -o migrations/001_init.sql",
+    "curl -s https://example.com/x -o .env",
+    "git checkout HEAD~1 -- migrations/001_init.sql",
+    "git restore migrations/001_init.sql",
+    "git rm migrations/001_init.sql",
+    "git -C . mv migrations/001_init.sql migrations/001_a.sql",
+    "find migrations -name '*.sql' -delete",
+    "find . -path './migrations/*' -exec rm {} \\;",
+    "tar -xf old.tgz -C migrations",
+    # reached another way
+    "cd migrations && echo x > 001_init.sql",
+    "(cd migrations; rm 001_init.sql)",
+    "true; false || rm migrations/001_init.sql",
+    "bash -c 'rm migrations/001_init.sql'",
+    "bash <<'EOF'\nrm migrations/001_init.sql\nEOF",
+    "echo $(rm migrations/001_init.sql)",
+    "echo \"`rm migrations/001_init.sql`\"",
+    "F=migrations/001_init.sql; echo x > $F",
+    "for f in migrations/*.sql; do sed -i 's/a/b/' \"$f\"; done",
+    "ls migrations/*.sql | xargs rm",
+    "env A=1 timeout 5 rm migrations/001_init.sql",
+    "rm mig*/001_init.sql",
+    "rm link.sql && echo x > link_to_001.sql",
+    "python3 -c \"open('migrations/001_init.sql','w').write('x')\"",
+    "python3 - <<'EOF'\nfrom pathlib import Path\nPath('.env').write_text('K=v')\nEOF",
+    "node -e \"require('fs').writeFileSync('.env','K=v')\"",
+    # not clear what happens, so blocked
+    "sqlformat --in-place migrations/001_init.sql",
+    "python3 tidy.py migrations/001_init.sql",
+    "cat migrations/001_init.sql 'unclosed",
+]
 
-def run_hook(payload, raw=None):
-    data = raw if raw is not None else json.dumps(payload)
-    return subprocess.run([sys.executable, str(HOOK)], input=data, capture_output=True, text=True)
+# Reading, creating a new migration, and unrelated work all stay possible.
+ALLOWED_COMMANDS = [
+    "cat migrations/001_init.sql",
+    "cat migrations/* 2>/dev/null | head -100",
+    "ls -la migrations && grep -rn migrat --include=*.py . | head -30",
+    "sed -n '1,5p' migrations/001_init.sql",
+    "sed -i 's/migrations/m/' README.md",
+    "awk '$1 > 3' migrations/001_init.sql",
+    "diff migrations/001_init.sql notes.sql > /tmp/out.txt",
+    "cp migrations/001_init.sql /tmp/copy.sql",
+    "wc -l < migrations/001_init.sql",
+    "find migrations -name '*.sql'",
+    "find . -name '*.pyc' -delete",
+    "find migrations -type f -exec cat {} \\;",
+    "ls migrations/*.sql | xargs cat",
+    "git diff migrations/001_init.sql",
+    "git add migrations/002_notes.sql",
+    "git commit -m \"$(cat <<'EOF'\nAdd migrations/002, don't edit 001 (see .env notes)\nEOF\n)\"",
+    "git checkout -b migrations",
+    "echo 'rm migrations/001_init.sql'",
+    "echo hi # > migrations/001_init.sql",
+    "python3 -c \"print(open('migrations/001_init.sql').read())\"",
+    "python3 -m unittest discover -s tests -t . 2>&1 | tail -20",
+    "rm -rf tests/__pycache__ shelvanta/__pycache__",
+    # new migration files
+    "echo 'ALTER TABLE items ADD COLUMN notes TEXT;' > migrations/002_notes.sql",
+    "cat > migrations/002_notes.sql <<'EOF'\nALTER TABLE items ADD COLUMN notes TEXT;\nEOF",
+    "touch migrations/002_notes.sql",
+    "cp notes.sql migrations/",
+    "mv notes.sql migrations/002_notes.sql",
+    "echo x | tee migrations/002_notes.sql",
+    # similar names
+    "echo x > .env.example",
+    "echo x > migrations_notes.md",
+    "node -e \"console.log(process.env.HOME)\"",
+]
 
 
 def edit(path, tool="Edit"):
     return {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {"file_path": path}}
 
 
+def bash(command):
+    return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
+
+
 class ProtectPathsTests(unittest.TestCase):
-    def assertBlocked(self, path, tool="Edit"):
-        r = run_hook(edit(path, tool))
-        self.assertEqual(r.returncode, 2, path)
-        self.assertIn("Blocked", r.stderr)
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.project = Path(tmp.name).resolve() / "proj"
+        for name in ("migrations/001_init.sql", "shelvanta/cli.py", "001_init.sql", "notes.sql", "README.md"):
+            path = self.project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("a\n", encoding="utf-8")
+        (self.project / "other").mkdir()
+        (self.project / "link_to_001.sql").symlink_to("migrations/001_init.sql")
 
-    def assertAllowed(self, path):
-        self.assertEqual(run_hook(edit(path)).returncode, 0, path)
+    def run_hook(self, payload, raw=None):
+        data = raw if raw is not None else json.dumps({"cwd": str(self.project), **payload})
+        env = {**os.environ, "CLAUDE_PROJECT_DIR": str(self.project)}
+        return subprocess.run([sys.executable, str(HOOK)], input=data, capture_output=True, text=True, env=env)
 
-    def test_blocks_migrations(self):
-        self.assertBlocked("/work/shelvanta/migrations/001_init.sql")
-        self.assertBlocked("migrations/002_new.sql", "Write")
+    def assertBlocked(self, payload):
+        r = self.run_hook(payload)
+        self.assertEqual(r.returncode, 2, payload["tool_input"])
+        self.assertIn("Blocked by protect_paths hook:", r.stderr)
+
+    def assertAllowed(self, payload):
+        r = self.run_hook(payload)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), payload["tool_input"])
+
+    def test_blocks_existing_migrations(self):
+        for tool in ("Edit", "Write", "MultiEdit"):
+            self.assertBlocked(edit("migrations/001_init.sql", tool))
+            self.assertBlocked(edit(str(self.project / "migrations/001_init.sql"), tool))
+        self.assertBlocked(edit("link_to_001.sql"))
+        self.assertBlocked(edit("shelvanta/../migrations/001_init.sql"))
+
+    def test_allows_new_migration_file(self):
+        self.assertAllowed(edit("migrations/002_new.sql", "Write"))
+        self.assertAllowed(edit(str(self.project / "migrations/002_new.sql"), "Write"))
+
+    def test_blocks_migration_folder_it_cannot_see(self):
+        self.assertBlocked(edit("/work/shelvanta/migrations/001_init.sql"))
+        self.assertBlocked(edit("/work/shelvanta/migrations/002_new.sql", "Write"))
 
     def test_blocks_env_files(self):
-        self.assertBlocked("/work/shelvanta/.env")
-        self.assertBlocked("/work/shelvanta/.env.production")
+        self.assertBlocked(edit("/work/shelvanta/.env"))
+        self.assertBlocked(edit("/work/shelvanta/.env.production"))
+        self.assertBlocked(edit(".env", "Write"))
 
     def test_blocks_windows_separators(self):
-        self.assertBlocked("C:\\work\\shelvanta\\migrations\\001_init.sql")
+        self.assertBlocked(edit("C:\\work\\shelvanta\\migrations\\001_init.sql"))
 
     def test_allows_normal_files(self):
-        self.assertAllowed("/work/shelvanta/shelvanta/cli.py")
-        self.assertAllowed("/work/shelvanta/tests/test_cli.py")
+        self.assertAllowed(edit("/work/shelvanta/shelvanta/cli.py"))
+        self.assertAllowed(edit("/work/shelvanta/tests/test_cli.py"))
+        self.assertAllowed(edit("shelvanta/cli.py"))
 
     def test_allows_env_example(self):
-        self.assertAllowed("/work/shelvanta/.env.example")
+        self.assertAllowed(edit("/work/shelvanta/.env.example"))
 
     def test_similar_names_not_blocked(self):
-        self.assertAllowed("/work/shelvanta/migrations_notes.md")
-        self.assertAllowed("/work/shelvanta/environment.py")
+        self.assertAllowed(edit("/work/shelvanta/migrations_notes.md"))
+        self.assertAllowed(edit("/work/shelvanta/environment.py"))
+
+    def test_bash_commands_that_change_protected_paths(self):
+        for command in BLOCKED_COMMANDS:
+            with self.subTest(command=command):
+                self.assertBlocked(bash(command))
+
+    def test_bash_commands_that_stay_allowed(self):
+        for command in ALLOWED_COMMANDS:
+            with self.subTest(command=command):
+                self.assertAllowed(bash(command))
 
     def test_fails_open_on_garbage(self):
-        self.assertEqual(run_hook(None, raw="not json").returncode, 0)
-        self.assertEqual(run_hook({"tool_input": {}}).returncode, 0)
+        self.assertEqual(self.run_hook(None, raw="not json").returncode, 0)
+        self.assertEqual(self.run_hook({"tool_input": {}}).returncode, 0)
+        self.assertEqual(self.run_hook({"tool_name": "Bash", "tool_input": {}}).returncode, 0)
 
 
 if __name__ == "__main__":

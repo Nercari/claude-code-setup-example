@@ -4,9 +4,9 @@ Merge evidence for claude-code-setup-example. Paste the real output of these com
 
 ## Essential check
 
-The sample's own checker (the same one CI runs).
+The sample's own checker (the same one CI runs, it includes the hook tests) and the tests that keep the published results in step with the saved runs.
 
 ```
 python3 check.py
-python -m unittest tests.test_merge_gate -q
+python3 -m unittest tests.test_merge_gate tests.test_score_tasks -q
 ```
