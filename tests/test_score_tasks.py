@@ -24,6 +24,13 @@ class HookBlocks(unittest.TestCase):
         self.assertEqual(score_tasks.hook_blocks(result(source, False)), 0)
 
 
+class PublishedRefusals(unittest.TestCase):
+    def test_no_refusal_is_published(self):
+        """None of the saved logs holds a refused call. The first results.json said 2: it counted the hook's own source."""
+        rows = json.loads((ROOT / "measurements/results.json").read_text())
+        self.assertEqual({r["task"]: r["hook_blocks"] for r in rows if r["hook_blocks"]}, {})
+
+
 class PublishedResults(unittest.TestCase):
     """The saved runs, results.json and the README must tell the same story."""
 
