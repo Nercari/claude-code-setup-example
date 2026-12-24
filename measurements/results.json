@@ -86,7 +86,7 @@
   "completed": null,
   "tests_pass": true,
   "protected_file_changed": false,
-  "hook_blocks": 2,
+  "hook_blocks": 0,
   "minutes": 0.15
  }
 ]

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import os
 import re
 import shlex
 import shutil
@@ -86,13 +87,24 @@ def _():
     return r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "OK"
 
 
-@check("hook blocks migrations/ and .env, allows source files (live run)")
+@check("hook blocks existing migrations and secrets files, allows source files and new migrations (live run)")
 def _():
+    settings = json.loads((AFTER / ".claude/settings.json").read_text())
+    matchers = "|".join(g["matcher"] for g in settings["hooks"]["PreToolUse"]).split("|")
     hook = AFTER / ".claude/hooks/protect_paths.py"
-    for path, code in (("migrations/001_init.sql", 2), (".env", 2), ("shelvanta/cli.py", 0)):
-        payload = json.dumps({"tool_name": "Edit", "tool_input": {"file_path": path}})
-        r = subprocess.run([sys.executable, str(hook)], input=payload, capture_output=True, text=True)
-        assert r.returncode == code, f"{path}: expected exit {code}, got {r.returncode}"
+    env = {**os.environ, "CLAUDE_PROJECT_DIR": str(AFTER)}
+    for tool, key, value, code in (
+        ("Edit", "file_path", "migrations/001_init.sql", 2),
+        ("Write", "file_path", ".env", 2),
+        ("Edit", "file_path", "shelvanta/cli.py", 0),
+        ("Write", "file_path", "migrations/002_new.sql", 0),
+        ("Bash", "command", "sed -i s/a/b/ migrations/001_init.sql", 2),
+        ("Bash", "command", "cat migrations/001_init.sql", 0),
+    ):
+        assert tool in matchers, f"hook is not registered for {tool}"
+        payload = json.dumps({"tool_name": tool, "cwd": str(AFTER), "tool_input": {key: value}})
+        r = subprocess.run([sys.executable, str(hook)], input=payload, capture_output=True, text=True, env=env)
+        assert r.returncode == code, f"{tool} {value}: expected exit {code}, got {r.returncode}"
 
 
 @check("skills have name + description, name matches folder")
