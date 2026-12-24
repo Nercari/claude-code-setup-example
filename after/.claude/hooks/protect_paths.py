@@ -236,8 +236,9 @@ def tokenize(text):
 class ShellCheck:
     """Walk one shell command and raise Blocked if it would change a protected path."""
 
-    def __init__(self, text, cwd, variables=None, around=""):
+    def __init__(self, text, cwd, variables=None, around="", lost=False):
         self.text, self.cwd = text, cwd
+        self.lost = lost  # it moved to a folder whose name is not known before it runs
         self.around = around  # the command that this one is part of
         self.vars = dict(variables or {})
 
@@ -261,9 +262,9 @@ class ShellCheck:
                 self.command([self.resolve(a) for a in argv], stdin, piped)
                 argv, stdin, redirects, piped = [], [], [], value in ("|", "|&")
                 if value == "(":
-                    saved.append(self.cwd)
+                    saved.append((self.cwd, self.lost))
                 elif value == ")" and saved:
-                    self.cwd = saved.pop()
+                    self.cwd, self.lost = saved.pop()
             elif tokens[i + 1][0] == "word":  # a redirect and its target
                 i += 1
                 target = self.resolve(tokens[i][1])
@@ -274,7 +275,8 @@ class ShellCheck:
             i += 1
 
     def recurse(self, text, variables=()):
-        ShellCheck(text.replace(DYN, "$"), self.cwd, {**self.vars, **dict(variables)}, f"{self.around}\n{self.text}").run()
+        ShellCheck(text.replace(DYN, "$"), self.cwd, {**self.vars, **dict(variables)},
+                   f"{self.around}\n{self.text}", self.lost).run()
 
     def resolve(self, word):
         def value(m):
@@ -299,8 +301,18 @@ class ShellCheck:
             return glob.glob(os.path.join(self.cwd, os.path.expanduser(word))) or [word]
         return [word]
 
+    def go(self, folder):
+        """Move to another folder, as `cd` does."""
+        if DYN in folder:
+            self.lost = True
+        else:
+            self.lost = self.lost and not os.path.isabs(os.path.expanduser(folder))
+            self.cwd = os.path.normpath(os.path.join(self.cwd, os.path.expanduser(folder)))
+
     def check(self, word, whole_tree=False):
         for path in self.expand(word):
+            if self.lost and not os.path.isabs(os.path.expanduser(path)) and not MENTION.search(path):
+                self.unsure("the folder it works in cannot be read before it runs")
             reason = protected_reason(path, self.cwd)
             if reason:
                 raise Blocked(reason)
@@ -332,7 +344,17 @@ class ShellCheck:
                 if a in WRAPPER_VALUES.get(name, ()):
                     if (name, a) in (("env", "-C"), ("env", "--chdir"), ("sudo", "-D")):
                         folder = "".join(args[i + 1:i + 2])
+                    if name == "time" and a == "-o":
+                        self.check("".join(args[i + 1:i + 2]))
                     i += 1
+                elif name == "env" and re.match(r"^(-S|--split-string)", a):  # env -S 'cmd args'
+                    text = re.sub(r"^(-S|--split-string=?)", "", a)
+                    if not text:
+                        i += 1
+                        text = "".join(args[i:i + 1])
+                    self.recurse(text)
+                elif name == "env" and re.match(r"^-C.", a):
+                    folder = a[2:]
                 elif a.startswith("--chdir="):
                     folder = a.split("=", 1)[1]
                 elif re.match(r"^\w+=", a):
@@ -344,11 +366,11 @@ class ShellCheck:
                 i += 1
             if name == "xargs" and args[i:] and self.may_change(args[i:]):
                 self.unsure("xargs hands it to a program that may change it")
-            cwd = self.cwd
+            before = self.cwd, self.lost
             if folder:
-                self.cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(folder)))
+                self.go(folder)
             self.command(inner + args[i:], stdin, piped)
-            self.cwd = cwd
+            self.cwd, self.lost = before
             return
 
         paths, options, literal = [], [], False
@@ -362,22 +384,26 @@ class ShellCheck:
             else:
                 paths.append(a)
 
-        if name in ("for", "select", "read"):
+        if name in ("export", "declare", "local", "readonly", "typeset"):
+            self.vars.update(a.split("=", 1) for a in args if re.match(r"^\w+=", a))
+        elif name in ("for", "select", "read"):
             self.vars.update({a: DYN + "()" for a in (paths if name == "read" else paths[:1])})
         elif name in ("cd", "pushd"):
-            if paths and DYN not in paths[0]:
-                self.cwd = os.path.normpath(os.path.join(self.cwd, os.path.expanduser(paths[0])))
+            if paths:
+                self.go(paths[0])
         elif name == "eval":
             self.recurse(" ".join(args))
         elif name in SHELLS:
             for text in stdin:
                 self.recurse(text)
-            flag = next((i for i, a in enumerate(args) if re.match(r"^-\w*c$", a)), None)
+            flag = next((i for i, a in enumerate(args) if re.match(r"^-\w*c\w*$", a)), None)
             if flag is None:
                 if piped and (not paths or any(re.match(r"^-\w*s", o) for o in options)):
                     self.unsure(f"a pipe hands '{name}' its code")
                 self.unknown(name, paths)
             else:  # the words after the code are its $0, $1 and so on
+                while args[flag + 1:] and args[flag + 1].startswith("-"):
+                    flag += 1
                 given = {str(n): a for n, a in enumerate(args[flag + 2:]) if DYN not in a}
                 self.recurse("".join(args[flag + 1:flag + 2]), {**assigned, **given})
         elif name in CHANGERS:
@@ -399,8 +425,12 @@ class ShellCheck:
         elif name in ("tar", "unzip"):
             self.unpack(name, args, paths)
         elif name in OUTPUT_OPTIONS:
-            for value in self.option_values(args, OUTPUT_OPTIONS[name]):
+            named = list(self.option_values(args, OUTPUT_OPTIONS[name]))
+            for value in named:
                 self.check(value)
+            if (name == "wget" and not named) or (name == "curl" and any(re.match(r"^-\w*O|^--remote-name", o) for o in options)):
+                for url in paths:  # saved under the last part of its address
+                    self.check(re.split(r"[?#]", url)[0].rsplit("/", 1)[-1] or "index.html")
         elif name not in READERS:
             self.unknown(name, paths)
 
@@ -420,6 +450,8 @@ class ShellCheck:
             return any(re.match(r"^-[nErszub]*i|^--in-place", a) for a in argv)
         if name == "git":
             return not {"diff", "log", "show", "status", "add", "blame", "ls-files"} & set(argv)
+        if name in OUTPUT_OPTIONS:
+            return any(True for _ in self.option_values(argv, OUTPUT_OPTIONS[name]))
         return name not in READERS
 
     def unknown(self, name, paths):
@@ -522,12 +554,14 @@ class ShellCheck:
                 self.unsure(f"the inline {name} code may take a path from the environment")
 
     def git(self, args):
-        cwd = self.cwd
+        before = self.cwd, self.lost
         while args and args[0].startswith("-"):
             if args[0] in ("-C", "-c") and len(args) > 1:
                 if args[0] == "-C":
-                    self.cwd = os.path.join(self.cwd, os.path.expanduser(args[1]))
+                    self.go(args[1])
                 args = args[1:]
+            elif args[0].startswith("-C"):
+                self.go(args[0][2:])
             args = args[1:]
         sub, rest = (args[0], args[1:]) if args else ("", [])
         paths = [a for a in rest if not a.startswith("-")]
@@ -538,9 +572,9 @@ class ShellCheck:
         if sub == "mv":
             self.copy("mv", rest, paths)
         elif sub in GIT_CHANGERS and not index_only and not new_branch:
-            for p in paths:
-                self.check(p)
-        self.cwd = cwd
+            for p in paths:  # a named folder counts with all that is in it
+                self.check(p, whole_tree=sub != "clean" and os.path.normpath(p) != ".")
+        self.cwd, self.lost = before
 
     def find(self, args):
         starts = []
@@ -552,7 +586,8 @@ class ShellCheck:
         changes = "-delete" in args
         for i, a in enumerate(args):
             if a in ("-exec", "-execdir", "-ok", "-okdir") and i + 1 < len(args):
-                changes = changes or self.may_change(args[i + 1:])
+                end = next((n for n in range(i + 1, len(args)) if args[n] in (";", "+")), len(args))
+                changes = changes or self.may_change(args[i + 1:end] or [""])
         if changes:
             for s in starts:
                 self.check(s)
@@ -563,6 +598,12 @@ class ShellCheck:
         if name == "tar" and not (
             "--extract" in args or re.match(r"^\w*x", "".join(args[:1])) or any(re.match(r"^-\w*x", a) for a in args)
         ):
+            for a, b in zip(args, args[1:]):  # `tar -cf new.tar files` writes the archive
+                if re.match(r"^-?\w*[cru]\w*f$|^-f$|^--file$", a):
+                    self.check(b)
+            for a in args:
+                if a.startswith("--file="):
+                    self.check(a.split("=", 1)[1])
             return
         folders = list(self.option_values(args, ("-C", "--directory") if name == "tar" else ("-d",)))
         if name == "tar":
