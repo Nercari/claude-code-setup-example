@@ -109,7 +109,15 @@ BLOCKED_COMMANDS = [
     "mv services services_old",
     "git rm -r services",
     "git restore services",
+    # several short options in one word
+    "curl -sLo migrations/001_init.sql https://example.com/x",
+    "wget -qO migrations/001_init.sql https://example.com/x",
+    "sort -uo migrations/001_init.sql notes.sql",
+    "cp -ft migrations 001_init.sql",
     # programs that run another program
+    "bash scripts/tidy.sh -c migrations/001_init.sql",
+    "bash -euo pipefail -c 'rm migrations/001_init.sql'",
+    "cat <<EOF\n$(rm \"migrations/001_init.sql\")\nEOF",
     "sh -ce 'rm migrations/001_init.sql'",
     "bash -c -- 'rm migrations/001_init.sql'",
     "sh -c -e 'rm migrations/001_init.sql'",
@@ -197,6 +205,8 @@ ALLOWED_COMMANDS = [
     "git checkout main",
     "git restore shelvanta",
     "sort migrations/001_init.sql",
+    "curl -fsSL https://example.com/x -d @migrations/001_init.sql",
+    "wget -qO- https://example.com/migrations/001_init.sql",
     "curl -s https://example.com/migrations/001_init.sql",
     "tar xf old.tgz && ls migrations",
     "timeout 5 cat migrations/001_init.sql",
@@ -265,6 +275,7 @@ class ProtectPathsTests(unittest.TestCase):
     def test_allows_new_migration_under_a_folder_with_brackets(self):
         self.project = self.project.rename(self.project.with_name("[work] proj"))
         self.assertAllowed(edit("migrations/002_new.sql", "Write"))
+        self.assertBlocked(bash("rm mig*/001_init.sql"))
 
     def test_blocks_migration_folder_it_cannot_see(self):
         self.assertBlocked(edit("/work/shelvanta/migrations/001_init.sql"))

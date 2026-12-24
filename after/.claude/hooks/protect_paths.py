@@ -138,6 +138,20 @@ def closing_paren(text, start):
     raise ValueError("unclosed (")
 
 
+def substitutions(text):
+    """The commands in the live $(...) and backticks of an unquoted heredoc body."""
+    found, i = [], 0
+    while i < len(text):
+        if text[i] == "\\":
+            i += 1
+        elif text.startswith("$(", i) or text[i] == "`":
+            start = i + (2 if text[i] == "$" else 1)
+            i = closing_paren(text, i + 1) if text[i] == "$" else text.index("`", start)
+            found.append(text[start:i])
+        i += 1
+    return found
+
+
 def tokenize(text):
     """Split a command into (kind, value) tokens: 'op', 'word', 'stdin'.
 
@@ -226,8 +240,8 @@ def tokenize(text):
                             break
                         body.append(line)
                     tokens[index] = ("stdin", "\n".join(body))
-                    if not literal and re.search(r"\$\(|`", tokens[index][1]):  # the shell runs these too
-                        nested += [(index, inner) for _, inner in tokenize('"%s"' % tokens[index][1].replace('"', '\\"'))[1]]
+                    if not literal:  # the shell runs the $(...) in this text too
+                        nested += [(index, inner) for inner in substitutions(tokens[index][1])]
                 heredocs = []
     end_word()
     return tokens, nested
@@ -298,7 +312,8 @@ class ShellCheck:
             self.unsure("its target cannot be read before it runs")
             return []
         if re.search(r"[*?\[]", word):
-            return glob.glob(os.path.join(self.cwd, os.path.expanduser(word))) or [word]
+            word = os.path.expanduser(word)
+            return glob.glob(word if os.path.isabs(word) else os.path.join(glob.escape(self.cwd), word)) or [word]
         return [word]
 
     def go(self, folder):
@@ -396,7 +411,10 @@ class ShellCheck:
         elif name in SHELLS:
             for text in stdin:
                 self.recurse(text)
-            flag = next((i for i, a in enumerate(args) if re.match(r"^-\w*c\w*$", a)), None)
+            # Options end at the script name. The word after `-o`, as in `-euo pipefail`, is a value.
+            first = next((i for i, a in enumerate(args) if not a.startswith("-")
+                          and not (i and re.match(r"^-\w*[oO]$", args[i - 1]))), len(args))
+            flag = next((i for i, a in enumerate(args[:first]) if re.match(r"^-\w*c\w*$", a)), None)
             if flag is None:
                 if piped and (not paths or any(re.match(r"^-\w*s", o) for o in options)):
                     self.unsure(f"a pipe hands '{name}' its code")
@@ -436,13 +454,15 @@ class ShellCheck:
 
     @staticmethod
     def option_values(args, names):
-        """Values of the given options, written as `-o x`, `-ox`, `--out x` or `--out=x`."""
+        """Values of the given options, written as `-o x`, `-ox`, `-qo x`, `--out x` or `--out=x`."""
         for i, a in enumerate(args):
             for n in names:
                 if a == n and i + 1 < len(args):
                     yield args[i + 1]
                 elif a != n and a.startswith(n + "=" if n.startswith("--") else n):
                     yield a[len(n):].lstrip("=")
+                elif len(n) == 2 and re.match(r"^-[A-Za-z]+$", a) and a.endswith(n[1]) and i + 1 < len(args):
+                    yield args[i + 1]
 
     def may_change(self, argv):
         name = os.path.basename(argv[0])
