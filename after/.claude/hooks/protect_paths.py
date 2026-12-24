@@ -46,6 +46,14 @@ HEREDOC_NAME = re.compile(r"[ \t]*(['\"]?)([^\s'\"<>|&;()]+)\1")
 
 KEYWORDS = {"{", "}", "!", "if", "then", "elif", "else", "fi", "do", "done", "while", "until", "esac"}
 WRAPPERS = {"sudo", "doas", "env", "command", "builtin", "exec", "nohup", "nice", "time", "timeout", "stdbuf", "xargs"}
+# Their options that take the next word as a value.
+WRAPPER_VALUES = {
+    "sudo": {"-u", "-g", "-h", "-p", "-D", "-R", "-T", "-C"}, "doas": {"-u", "-C"}, "nice": {"-n"}, "exec": {"-a"},
+    "env": {"-C", "--chdir", "-u", "--unset"}, "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "time": {"-f", "-o"}, "stdbuf": {"-i", "-o", "-e"}, "xargs": {"-I", "-n", "-P", "-L", "-d", "-s", "-a", "-E"},
+}
+# Folders of installed or generated files: a `migrations` folder in there is not the project's own.
+GENERATED = {"node_modules", ".venv", "venv", "site-packages", ".git", "__pycache__"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 INTERPRETERS = re.compile(r"^(python[\d.]*|node|deno|bun|ruby|perl|php)$")
 # Every path argument of these is changed.
@@ -70,7 +78,7 @@ READERS = {
 }
 KNOWN = CHANGERS | COPIERS | SHELLS | READERS | WRAPPERS | {"sed", "awk", "gawk", "dd", "git", "find", "tar", "unzip", "eval"}
 WRITES_IN_CODE = re.compile(
-    r"open\([^)]*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]|write|append(?:File|_)|unlink|remove|rename|replace\(|rmtree"
+    r"open\([^)]*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]|write|put_contents|append(?:File|_)|unlink|remove|rename|replace\(|rmtree"
     r"|shutil|truncate|touch|copy|delete|chmod|system|subprocess|\bspawn|\bexec(?:File|Sync|FileSync)?\(", re.I)
 
 
@@ -96,7 +104,7 @@ def protected_reason(path, cwd="."):
             if i == len(parts) - 1:
                 if exists:
                     return f"'{part}/' is protected (applied migrations are never edited)"
-            elif exists or not os.path.isdir(os.path.dirname(target)) or re.search(r"[*?\[{]", target):
+            elif exists or not os.path.isdir(os.path.dirname(target)) or re.search(r"[*?\[{]", inside):
                 return f"'{part}/' is protected (applied migrations are never edited, only new files are added)"
         if parts and any(p.match(parts[-1]) for p in PROTECTED_FILES):
             return f"'{parts[-1]}' holds secrets and is protected"
@@ -113,9 +121,9 @@ def closing_paren(text, start):
         if c == "\\" and quote != "'":
             i += 1
         elif quote:
-            quote = "" if c == quote else quote
+            quote = "" if c == quote[-1] else quote
         elif c in "'\"":
-            quote = c
+            quote = "$'" if c == "'" and text[i - 1:i] == "$" else c
         elif text.startswith("<<", i) and not text.startswith("<<<", i):
             name = HEREDOC_NAME.match(text, i + 2 + text.startswith("<<-", i))
             end = name and re.compile(r"\n[ \t]*%s(?=[ \t]*(\n|\)|$))" % re.escape(name.group(2))).search(text, name.end())
@@ -161,8 +169,13 @@ def tokenize(text):
             if text[i + 1:i + 2] != "\n":
                 word, quoted = (word or "") + text[i + 1:i + 2], True
             i += 2
-        elif c == "'" or text.startswith("$'", i):
-            i += c == "$"
+        elif text.startswith("$'", i):  # here a backslash escapes, unlike in plain '...'
+            word, quoted, i = word or "", True, i + 2
+            while text[i] != "'":
+                i += text[i] == "\\"
+                word, i = word + text[i], i + 1
+            i += 1
+        elif c == "'":
             end = text.index("'", i + 1)
             word, quoted, i = (word or "") + text[i + 1:end], True, end + 1
         elif c == '"':
@@ -292,11 +305,13 @@ class ShellCheck:
             if reason:
                 raise Blocked(reason)
             full = os.path.join(self.cwd, os.path.expanduser(path))
-            if whole_tree and os.path.isdir(full):
-                for name in os.listdir(full):
-                    reason = protected_reason(name, full)
-                    if reason:
-                        raise Blocked(reason)
+            if whole_tree and os.path.isdir(full) and os.path.basename(os.path.normpath(full)) not in GENERATED:
+                for folder, dirs, files in os.walk(full):
+                    dirs[:] = [d for d in dirs if d not in GENERATED]
+                    for name in dirs + files:
+                        reason = protected_reason(name, folder)
+                        if reason:
+                            raise Blocked(reason)
 
     def command(self, argv, stdin, piped=False):
         while argv and argv[0] in KEYWORDS:
@@ -306,18 +321,34 @@ class ShellCheck:
             name, _, value = argv[0].partition("=")
             assigned[name], argv = value, argv[1:]
         if not argv:
-            self.vars.update({k: v for k, v in assigned.items() if DYN not in v})
+            self.vars.update(assigned)  # also a value that is not known yet, so an old one is not trusted
             return
         name, args = os.path.basename(argv[0]), argv[1:]
         if name in WRAPPERS:
-            bases = [os.path.basename(a) for a in args]
-            start = next((i for i, b in enumerate(bases) if b in KNOWN or INTERPRETERS.match(b)), None)
-            if start is None:
-                start = next((i for i, a in enumerate(args) if not a.startswith("-") and "=" not in a), len(args))
-            inner = args[start:]
-            if name == "xargs" and inner and self.may_change(inner):
+            inner, folder, i = [f"{k}={v}" for k, v in assigned.items()], None, 0
+            timed = False
+            while i < len(args):
+                a = args[i]
+                if a in WRAPPER_VALUES.get(name, ()):
+                    if (name, a) in (("env", "-C"), ("env", "--chdir"), ("sudo", "-D")):
+                        folder = "".join(args[i + 1:i + 2])
+                    i += 1
+                elif a.startswith("--chdir="):
+                    folder = a.split("=", 1)[1]
+                elif re.match(r"^\w+=", a):
+                    inner.append(a)
+                elif not a.startswith("-") and not (name == "timeout" and not timed):
+                    break
+                elif not a.startswith("-"):
+                    timed = True  # the duration
+                i += 1
+            if name == "xargs" and args[i:] and self.may_change(args[i:]):
                 self.unsure("xargs hands it to a program that may change it")
-            self.command(inner, stdin, piped)
+            cwd = self.cwd
+            if folder:
+                self.cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(folder)))
+            self.command(inner + args[i:], stdin, piped)
+            self.cwd = cwd
             return
 
         paths, options, literal = [], [], False
@@ -331,7 +362,9 @@ class ShellCheck:
             else:
                 paths.append(a)
 
-        if name in ("cd", "pushd"):
+        if name in ("for", "select", "read"):
+            self.vars.update({a: DYN + "()" for a in (paths if name == "read" else paths[:1])})
+        elif name in ("cd", "pushd"):
             if paths and DYN not in paths[0]:
                 self.cwd = os.path.normpath(os.path.join(self.cwd, os.path.expanduser(paths[0])))
         elif name == "eval":
@@ -341,7 +374,7 @@ class ShellCheck:
                 self.recurse(text)
             flag = next((i for i, a in enumerate(args) if re.match(r"^-\w*c$", a)), None)
             if flag is None:
-                if piped and not paths:
+                if piped and (not paths or any(re.match(r"^-\w*s", o) for o in options)):
                     self.unsure(f"a pipe hands '{name}' its code")
                 self.unknown(name, paths)
             else:  # the words after the code are its $0, $1 and so on
@@ -405,7 +438,7 @@ class ShellCheck:
         if into:
             dests, sources = into[:1], [w for w in words if w != into[0]]
         else:
-            dests, sources = [], words
+            dests, sources = ["."] if name == "ln" and len(words) == 1 else [], words
             # The destination is the last word. When an option stands before it (`-m 644`), it may be that
             # option's value, so the word before it counts as a destination too.
             while len(sources) > 1:
@@ -437,13 +470,14 @@ class ShellCheck:
         elif name.startswith("python"):
             code_flags = ("-c",)
         else:
-            code_flags = ("-e", "--eval", "-p", "-r")
+            code_flags = {"perl": ("-e", "-E"), "ruby": ("-e",), "php": ("-r",)}.get(
+                name, ("-e", "--eval", "-p", "--print", "-pe"))
         in_place, has_code, code, files, given, i = False, False, [], [], [], 0
         while i < len(args):
             a = args[i]
             takes_code = a in code_flags
-            glued = next((a[len(f):].lstrip("=") for f in code_flags if f not in ("-p", "-r") and a != f
-                          and a.startswith(f + "=" if f.startswith("--") else f)), None)
+            glued = None if takes_code else next((a[len(f):].lstrip("=") for f in code_flags
+                                                  if a.startswith(f + "=" if f.startswith("--") else f)), None)
             if name.startswith("python") and re.match(r"^-[bBdEiIOPqsSuvx]+c", a):  # -Bc, -uc'code'
                 glued = a.partition("c")[2] or None
                 takes_code = glued is None
@@ -452,6 +486,8 @@ class ShellCheck:
                 code.append(glued)
             elif name in ("awk", "gawk") and a == "-i" and args[i + 1:i + 2] == ["inplace"]:
                 in_place, i = True, i + 1
+            elif name in ("awk", "gawk") and a in ("-iinplace", "--include=inplace"):
+                in_place = True
             elif name in ("awk", "gawk") and a in ("-v", "-F"):
                 i += 1
                 given += args[i:i + 1]
@@ -474,7 +510,7 @@ class ShellCheck:
         if name not in filters:
             code += stdin
             if not in_place and not has_code:
-                if piped and not files:
+                if piped and (not files or "-" in args):
                     self.unsure(f"a pipe hands '{name}' its code")
                 self.unknown(name, files)
             given += files
@@ -512,6 +548,7 @@ class ShellCheck:
             if a.startswith("-") or a in ("(", "!"):
                 break
             starts.append(a)
+        starts = starts or ["."]
         changes = "-delete" in args
         for i, a in enumerate(args):
             if a in ("-exec", "-execdir", "-ok", "-okdir") and i + 1 < len(args):
@@ -519,7 +556,7 @@ class ShellCheck:
         if changes:
             for s in starts:
                 self.check(s)
-            if MENTION.search(" ".join(args)):
+            if self.mentions(" ".join(args)):
                 raise Blocked("find would change a protected path")
 
     def unpack(self, name, args, paths):
@@ -528,7 +565,15 @@ class ShellCheck:
         ):
             return
         folders = list(self.option_values(args, ("-C", "--directory") if name == "tar" else ("-d",)))
-        for p in (folders or ["."]) + paths[1:]:
+        if name == "tar":
+            archive = {b for a, b in zip(args, args[1:]) if re.match(r"^-\w*f$|^--file$", a)}
+            archive |= {a.split("=", 1)[1] for a in args if a.startswith("--file=")}
+            if args and not args[0].startswith("-"):  # `tar xf old.tgz`
+                archive |= set(args[:2])
+            members = [p for p in paths if p not in archive]
+        else:
+            members = paths[1:]
+        for p in (folders or ["."]) + members:
             self.check(p)
 
 

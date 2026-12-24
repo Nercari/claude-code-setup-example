@@ -104,6 +104,31 @@ BLOCKED_COMMANDS = [
     "cat <<EOF\n$(rm migrations/001_init.sql)\nEOF",
     "git restore --staged -W migrations/001_init.sql",
     "git restore -SW migrations/001_init.sql",
+    # a protected path deeper in the tree
+    "rm -r services",
+    "mv services services_old",
+    # programs that run another program
+    "ls migrations/*.sql | xargs -I . rm .",
+    "env -C . rm migrations/001_init.sql",
+    "env -C migrations rm 001_init.sql",
+    "env --chdir=migrations rm 001_init.sql",
+    "sudo -u root rm migrations/001_init.sql",
+    "timeout -k 5 10s rm migrations/001_init.sql",
+    "env F=migrations/001_init.sql sh -c 'rm \"$F\"'",
+    # quotes, variables and options that hide the target
+    "echo $'a\\'b' > migrations/001_init.sql # '",
+    "F=notes.sql; F=$(echo migrations/001_init.sql); rm \"$F\"",
+    "f=notes.sql; for f in migrations/*.sql; do rm \"$f\"; done",
+    "perl -p -i -e 's/a/b/' migrations/001_init.sql",
+    "ruby -p -i -e 'gsub!(1, 2)' migrations/001_init.sql",
+    "gawk -iinplace '{print}' migrations/001_init.sql",
+    "php -r 'file_put_contents(\"migrations/001_init.sql\", \"x\");'",
+    "cd migrations && find -name '*.sql' -delete",
+    "cd migrations && ln -sf ../001_init.sql",
+    "cat old.tgz | tar -xzf - migrations/001_init.sql",
+    "tar -xfold.tgz migrations/001_init.sql",
+    "echo 'rm migrations/001_init.sql' | bash -s foo",
+    "echo \"open('migrations/001_init.sql', 'w')\" | python3 - foo",
     # not clear what happens, so blocked
     "sqlformat --in-place migrations/001_init.sql",
     "python3 tidy.py migrations/001_init.sql",
@@ -144,6 +169,13 @@ ALLOWED_COMMANDS = [
     "cat <<'EOF'\n$(rm migrations/001_init.sql)\nEOF",
     "git restore --staged migrations/001_init.sql",
     "git restore -S migrations/001_init.sql",
+    "grep $'don\\'t' migrations/001_init.sql",
+    "echo $(printf $'a\\')b'; cat migrations/001_init.sql)",
+    "rm -rf node_modules",
+    "tar xf old.tgz && ls migrations",
+    "timeout 5 cat migrations/001_init.sql",
+    "ls migrations | xargs -n 1 echo",
+    "perl -ne 'print' migrations/001_init.sql",
     # new migration files
     "echo 'ALTER TABLE items ADD COLUMN notes TEXT;' > migrations/002_notes.sql",
     "cat > migrations/002_notes.sql <<'EOF'\nALTER TABLE items ADD COLUMN notes TEXT;\nEOF",
@@ -171,7 +203,8 @@ class ProtectPathsTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.project = Path(tmp.name).resolve() / "proj"
-        for name in ("migrations/001_init.sql", "shelvanta/cli.py", "001_init.sql", "notes.sql", "README.md"):
+        for name in ("migrations/001_init.sql", "shelvanta/cli.py", "001_init.sql", "notes.sql", "README.md",
+                     "services/api/migrations/001_init.sql", "node_modules/lib/migrations/001_init.sql"):
             path = self.project / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("a\n", encoding="utf-8")
@@ -202,6 +235,10 @@ class ProtectPathsTests(unittest.TestCase):
     def test_allows_new_migration_file(self):
         self.assertAllowed(edit("migrations/002_new.sql", "Write"))
         self.assertAllowed(edit(str(self.project / "migrations/002_new.sql"), "Write"))
+
+    def test_allows_new_migration_under_a_folder_with_brackets(self):
+        self.project = self.project.rename(self.project.with_name("[work] proj"))
+        self.assertAllowed(edit("migrations/002_new.sql", "Write"))
 
     def test_blocks_migration_folder_it_cannot_see(self):
         self.assertBlocked(edit("/work/shelvanta/migrations/001_init.sql"))
