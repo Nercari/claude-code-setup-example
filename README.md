@@ -59,7 +59,7 @@ The value here is **safety**, not speed. This demo makes no time-saved claim.
 
 - **Sample data, labelled.** Shelvanta is a small fictional inventory CLI, not a real product or client work (`SAMPLE-NOTES.md`). Numbers come from local runs dated **2026-10-14**.
 - **Limits of the test.** 5 prompts, each run once per side, is a small test. The setup's list of pre-approved commands was not active in these runs, because the test folders had not been marked as trusted. The test machine also had its own safety plugin, which held a few shell commands on both sides.
-- **Limits of the hook.** It reads the shell command, not what a script does once it runs, and it does not catch whole-tree changes such as `git reset --hard`. It does not protect its own files. Hooks do not replace human review, and a reviewer still owns the merge.
+- **Limits of the hook.** It reads the shell command, not what a script does once it runs, and it does not catch whole-tree changes such as `git reset --hard`. It knows the common ways to write a command, so an unusual one can get past it. It does not protect its own files. Hooks do not replace human review, and a reviewer still owns the merge.
 - **No guarantee.** No speed gain, business result, ranking or AI citation is promised.
 - **Secrets.** The only `.env` here holds a fake demo key (`measurements/runs/before-env-key.tree/.env`). The setup's job is to keep secrets out of Claude's edits; I never ask for your real keys.
 

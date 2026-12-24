@@ -21,6 +21,8 @@ What it cannot see
 - What a script, Makefile or other program does once it runs.
 - Paths built at run time that never spell out the protected name, and changes
   to a whole tree such as `git reset --hard` or unpacking an archive over it.
+- Every way to write a shell command. It reads the common ones, and an unusual
+  one can get past it.
 It is a guard against mistakes, not a sandbox.
 """
 import glob
@@ -129,7 +131,9 @@ def closing_paren(text, start):
 
 
 def tokenize(text):
-    """Split a command into (kind, value) tokens: 'op', 'word', 'stdin'. Also return nested $(...) commands."""
+    """Split a command into (kind, value) tokens: 'op', 'word', 'stdin'.
+
+    Also return the nested $(...) commands, each with the index of the token it belongs to."""
     tokens, nested, heredocs = [], [], []
     word, quoted, i = None, False, 0
 
@@ -143,11 +147,11 @@ def tokenize(text):
         """Read a live `$` or backtick at i. Return (text to add, next index)."""
         if text[i] == "`":
             end = text.index("`", i + 1)
-            nested.append(text[i + 1:end])
+            nested.append((len(tokens), text[i + 1:end]))
             return DYN + "()", end + 1
         if text.startswith("$(", i):
             end = closing_paren(text, i + 1)
-            nested.append(text[i + 2:end])
+            nested.append((len(tokens), text[i + 2:end]))
             return DYN + "()", end + 1
         return DYN, i + 1
 
@@ -194,13 +198,13 @@ def tokenize(text):
                 name = HEREDOC_NAME.match(text, i)
                 if not name:
                     raise ValueError("heredoc without a delimiter")
-                heredocs.append((len(tokens), name.group(2).lstrip("\\"), op == "<<-"))
+                heredocs.append((len(tokens), name.group(2).lstrip("\\"), op == "<<-", bool(name.group(1)) or "\\" in name.group(2)))
                 tokens.append(("stdin", ""))
                 i = name.end()
                 continue
             tokens.append(("op", op))
             if op == "\n":
-                for index, end_mark, strip_tabs in heredocs:
+                for index, end_mark, strip_tabs, literal in heredocs:
                     body = []
                     while i < len(text):
                         line = text[i:].partition("\n")[0]
@@ -209,6 +213,8 @@ def tokenize(text):
                             break
                         body.append(line)
                     tokens[index] = ("stdin", "\n".join(body))
+                    if not literal and re.search(r"\$\(|`", tokens[index][1]):  # the shell runs these too
+                        nested += [(index, inner) for _, inner in tokenize('"%s"' % tokens[index][1].replace('"', '\\"'))[1]]
                 heredocs = []
     end_word()
     return tokens, nested
@@ -217,15 +223,14 @@ def tokenize(text):
 class ShellCheck:
     """Walk one shell command and raise Blocked if it would change a protected path."""
 
-    def __init__(self, text, cwd, variables=None):
+    def __init__(self, text, cwd, variables=None, around=""):
         self.text, self.cwd = text, cwd
+        self.around = around  # the command that this one is part of
         self.vars = dict(variables or {})
 
     def run(self):
         tokens, nested = tokenize(self.text)
-        for inner in nested:
-            self.recurse(inner)
-        argv, stdin, redirects, saved = [], [], [], []
+        argv, stdin, redirects, saved, piped = [], [], [], [], False
         tokens.append(("op", ";"))
         i = 0
         while i < len(tokens):
@@ -235,10 +240,13 @@ class ShellCheck:
             elif kind == "stdin":
                 stdin.append(value)
             elif value in SEPARATORS:
+                for inner in [text for at, text in nested if at <= i]:
+                    self.recurse(inner)
+                nested = [(at, text) for at, text in nested if at > i]
                 for target in redirects:
                     self.check(target)
-                self.command([self.resolve(a) for a in argv], stdin)
-                argv, stdin, redirects = [], [], []
+                self.command([self.resolve(a) for a in argv], stdin, piped)
+                argv, stdin, redirects, piped = [], [], [], value in ("|", "|&")
                 if value == "(":
                     saved.append(self.cwd)
                 elif value == ")" and saved:
@@ -252,8 +260,8 @@ class ShellCheck:
                     redirects.append(target)
             i += 1
 
-    def recurse(self, text):
-        ShellCheck(text.replace(DYN, "$"), self.cwd, self.vars).run()
+    def recurse(self, text, variables=()):
+        ShellCheck(text.replace(DYN, "$"), self.cwd, {**self.vars, **dict(variables)}, f"{self.around}\n{self.text}").run()
 
     def resolve(self, word):
         def value(m):
@@ -267,7 +275,7 @@ class ShellCheck:
         return bool(inside or MENTION.search(text))
 
     def unsure(self, what):
-        if self.mentions(self.text):
+        if self.mentions(f"{self.around}\n{self.text}"):
             raise Blocked(f"the command names a protected path and {what}")
 
     def expand(self, word):
@@ -290,7 +298,7 @@ class ShellCheck:
                     if reason:
                         raise Blocked(reason)
 
-    def command(self, argv, stdin):
+    def command(self, argv, stdin, piped=False):
         while argv and argv[0] in KEYWORDS:
             argv = argv[1:]
         assigned = {}
@@ -309,7 +317,7 @@ class ShellCheck:
             inner = args[start:]
             if name == "xargs" and inner and self.may_change(inner):
                 self.unsure("xargs hands it to a program that may change it")
-            self.command(inner, stdin)
+            self.command(inner, stdin, piped)
             return
 
         paths, options, literal = [], [], False
@@ -333,9 +341,12 @@ class ShellCheck:
                 self.recurse(text)
             flag = next((i for i, a in enumerate(args) if re.match(r"^-\w*c$", a)), None)
             if flag is None:
+                if piped and not paths:
+                    self.unsure(f"a pipe hands '{name}' its code")
                 self.unknown(name, paths)
-            else:
-                self.recurse("".join(args[flag + 1:flag + 2]))
+            else:  # the words after the code are its $0, $1 and so on
+                given = {str(n): a for n, a in enumerate(args[flag + 2:]) if DYN not in a}
+                self.recurse("".join(args[flag + 1:flag + 2]), {**assigned, **given})
         elif name in CHANGERS:
             recursive = name == "rm" and any(re.match(r"^-\w*[rR]|^--recursive", o) for o in options)
             for p in paths:
@@ -343,7 +354,7 @@ class ShellCheck:
         elif name in COPIERS:
             self.copy(name, args, paths, options)
         elif name in ("sed", "awk", "gawk") or INTERPRETERS.match(name):
-            self.script_runner(name, args, stdin)
+            self.script_runner(name, args, stdin, piped)
         elif name == "dd":
             for a in args:
                 if a.startswith("of="):
@@ -388,27 +399,35 @@ class ShellCheck:
 
     def copy(self, name, args, paths, options=()):
         into = [] if name in ("rsync", "scp") else list(self.option_values(args, ("-t", "--target-directory")))
+        end = args.index("--") if "--" in args else len(args)
+        at = [i for i, a in enumerate(args) if a != "--" and (i > end or not a.startswith("-"))]
+        words = [args[i] for i in at]
         if into:
-            dest, sources = into[0], [p for p in paths if p != into[0]]
-        elif len(paths) > 1:
-            dest, sources = paths[-1], paths[:-1]
+            dests, sources = into[:1], [w for w in words if w != into[0]]
         else:
-            dest, sources = None, paths
+            dests, sources = [], words
+            # The destination is the last word. When an option stands before it (`-m 644`), it may be that
+            # option's value, so the word before it counts as a destination too.
+            while len(sources) > 1:
+                dests.append(sources[-1])
+                sources = sources[:-1]
+                before = args[at[len(sources)] - 1]
+                if before == "--" or not before.startswith("-") or "=" in before:
+                    break
         symbolic = any(re.match(r"^-\w*s|^--symbolic", o) for o in options)
         if name == "mv" or (name == "ln" and not symbolic):
             for s in sources:
                 self.check(s, whole_tree=name == "mv")
-        if dest is None:
-            return
-        if DYN not in dest and os.path.isdir(os.path.join(self.cwd, os.path.expanduser(dest))):
-            for s in sources:
-                for path in ([s] if DYN in s else self.expand(s)):
-                    # `dir/` and `dir/.` copy into the destination folder itself.
-                    self.check(os.path.join(dest, os.path.basename(path)))
-        else:
-            self.check(dest)
+        for dest in dests:
+            if DYN not in dest and os.path.isdir(os.path.join(self.cwd, os.path.expanduser(dest))):
+                for s in sources:
+                    for path in ([s] if DYN in s else self.expand(s)):
+                        # `dir/` and `dir/.` copy into the destination folder itself.
+                        self.check(os.path.join(dest, os.path.basename(path)))
+            else:
+                self.check(dest)
 
-    def script_runner(self, name, args, stdin):
+    def script_runner(self, name, args, stdin, piped=False):
         """sed, awk and language interpreters: files changed in place, and inline code that writes."""
         filters = ("sed", "awk", "gawk")
         if name == "sed":
@@ -419,14 +438,23 @@ class ShellCheck:
             code_flags = ("-c",)
         else:
             code_flags = ("-e", "--eval", "-p", "-r")
-        in_place, has_code, code, files, i = False, False, [], [], 0
+        in_place, has_code, code, files, given, i = False, False, [], [], [], 0
         while i < len(args):
             a = args[i]
             takes_code = a in code_flags
-            if name in ("awk", "gawk") and a == "-i" and args[i + 1:i + 2] == ["inplace"]:
+            glued = next((a[len(f):].lstrip("=") for f in code_flags if f not in ("-p", "-r") and a != f
+                          and a.startswith(f + "=" if f.startswith("--") else f)), None)
+            if name.startswith("python") and re.match(r"^-[bBdEiIOPqsSuvx]+c", a):  # -Bc, -uc'code'
+                glued = a.partition("c")[2] or None
+                takes_code = glued is None
+            if glued is not None:
+                has_code = True
+                code.append(glued)
+            elif name in ("awk", "gawk") and a == "-i" and args[i + 1:i + 2] == ["inplace"]:
                 in_place, i = True, i + 1
             elif name in ("awk", "gawk") and a in ("-v", "-F"):
                 i += 1
+                given += args[i:i + 1]
             elif name == "sed" and re.match(r"^-[nErszub]*i|^--in-place", a):
                 in_place = True
             elif name in ("perl", "ruby") and re.match(r"^-[pnlaw0-9]*(i|e$)", a):
@@ -446,11 +474,16 @@ class ShellCheck:
         if name not in filters:
             code += stdin
             if not in_place and not has_code:
+                if piped and not files:
+                    self.unsure(f"a pipe hands '{name}' its code")
                 self.unknown(name, files)
+            given += files
         for text in code:
             writes = ">" in text if name in ("awk", "gawk") else name != "sed" and WRITES_IN_CODE.search(text)
-            if writes and self.mentions(text):
+            if writes and self.mentions(" ".join([text, *given])):
                 raise Blocked(f"the inline {name} code names a protected path and looks like it writes")
+            if writes and re.search(r"environ|getenv|\bprocess\b|\bENV\b", text):
+                self.unsure(f"the inline {name} code may take a path from the environment")
 
     def git(self, args):
         cwd = self.cwd
@@ -462,7 +495,9 @@ class ShellCheck:
             args = args[1:]
         sub, rest = (args[0], args[1:]) if args else ("", [])
         paths = [a for a in rest if not a.startswith("-")]
-        index_only = sub == "restore" and "--staged" in rest and "--worktree" not in rest
+        short = "".join(a[1:] for a in rest if re.match(r"^-[A-Za-z]+$", a))
+        index_only = (sub == "restore" and ("--staged" in rest or "S" in short)
+                      and "--worktree" not in rest and "W" not in short)
         new_branch = sub == "checkout" and {"-b", "-B"} & set(rest)
         if sub == "mv":
             self.copy("mv", rest, paths)
