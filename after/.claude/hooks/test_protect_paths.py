@@ -66,6 +66,7 @@ BLOCKED_COMMANDS = [
     "git clean -fd",
     "git clean -fd .",
     "git clean -fd -e '*.log'",
+    "git clean -fdx -ebin",
     "git clean -fdx --exclude build",
     "cd shelvanta && git clean -fd ..",
     "git clean -fdx shelvanta",

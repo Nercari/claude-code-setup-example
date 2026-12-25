@@ -588,7 +588,7 @@ class ShellCheck:
             skip = {i + 1 for i, a in enumerate(rest[:-1]) if a in ("-e", "--exclude")}
             rest = [a for i, a in enumerate(rest) if i not in skip]
         paths = [a for a in rest if not a.startswith("-")]
-        dry_run = sub == "clean" and any(a == "--dry-run" or (re.match(r"^-[A-Za-z]+$", a) and "n" in a) for a in rest)
+        dry_run = sub == "clean" and any(a == "--dry-run" or re.match(r"^-[A-Za-df-z]*n", a) for a in rest)  # after e comes a pattern
         if sub == "clean" and not dry_run:
             paths.append(".")
         short = "".join(a[1:] for a in rest if re.match(r"^-[A-Za-z]+$", a))
