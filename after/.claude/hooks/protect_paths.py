@@ -584,11 +584,12 @@ class ShellCheck:
                 self.go(args[0][2:])
             args = args[1:]
         sub, rest = (args[0], args[1:]) if args else ("", [])
-        paths, after_sep, i = [], False, 0
+        paths, after_paths, after_sep, i = [], [], False, 0
         while i < len(rest):
             a = rest[i]
             if after_sep:
                 paths.append(a)
+                after_paths.append(a)
                 i += 1
             elif a == "--":
                 after_sep = True
@@ -606,9 +607,11 @@ class ShellCheck:
         new_branch = sub == "checkout" and {"-b", "-B"} & set(rest)
         has_separator = "--" in rest
         force = any(a in ("-f", "--force") or (re.match(r"^-[A-Za-z]+$", a) and "f" in a) for a in rest)
+        if has_separator:
+            paths = after_paths  # words before -- are branches or revisions
         if sub in ("clean", "restore") and not paths:
             paths = ["."]  # these commands act on the current folder when no path is given
-        if sub == "checkout" and not new_branch and not has_separator and (not paths or force):
+        if sub == "checkout" and not new_branch and (force or (has_separator and not paths)):
             paths = ["."]
         paths = ["." if p in (":/", ":(top)") else p for p in paths]
         if sub == "mv":

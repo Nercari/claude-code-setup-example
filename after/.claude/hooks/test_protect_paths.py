@@ -67,6 +67,8 @@ BLOCKED_COMMANDS = [
     "git clean -fd --exclude '*.log'",
     "git checkout -f",
     "git checkout -f HEAD",
+    "git checkout -f --",
+    "git checkout -f HEAD --",
     "git restore :/",
     "git checkout -- :/",
     "git clean -fd :/",
