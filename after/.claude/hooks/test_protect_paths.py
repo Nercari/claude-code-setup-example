@@ -81,6 +81,7 @@ BLOCKED_COMMANDS = [
     "git restore :/services",
     "git restore :/:",
     "git restore :/:migrations/001_init.sql",
+    "git restore ://migrations",
     "git restore ://migrations/001_init.sql",
     "git restore ://services",
     "cd shelvanta && git restore :/",
