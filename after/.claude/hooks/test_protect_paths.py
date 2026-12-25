@@ -65,6 +65,10 @@ BLOCKED_COMMANDS = [
     "git checkout .",
     "git clean -fd",
     "git clean -fd .",
+    "git clean -fd -e '*.log'",
+    "git clean -fdx --exclude build",
+    "cd shelvanta && git clean -fd ..",
+    "git clean -fdx shelvanta",
     "git rm migrations/001_init.sql",
     "git -C . mv migrations/001_init.sql migrations/001_a.sql",
     "find migrations -name '*.sql' -delete",
@@ -213,6 +217,9 @@ ALLOWED_COMMANDS = [
     "tar -czf /tmp/backup.tgz migrations",
     "git checkout main",
     "git restore shelvanta",
+    "git clean -n",
+    "git clean -nd",
+    "git clean --dry-run",
     "git diff -- ':!package-lock.json'",
     "git log -- ':(exclude)migrations'",
     "sort migrations/001_init.sql",
@@ -350,6 +357,9 @@ class ProtectPathsTests(unittest.TestCase):
         for command in ALLOWED_COMMANDS:
             with self.subTest(command=command):
                 self.assertAllowed(bash(command))
+
+    def test_clean_of_project_root_absolute_path_is_blocked(self):
+        self.assertBlocked(bash(f"git clean -fd {self.project}"))
 
     def test_fails_open_on_garbage(self):
         self.assertEqual(self.run_hook(None, raw="not json").returncode, 0)
