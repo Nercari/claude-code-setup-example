@@ -607,7 +607,7 @@ class ShellCheck:
         new_branch = sub == "checkout" and {"-b", "-B"} & set(rest)
         has_separator = "--" in rest
         force = any(a in ("-f", "--force") or (re.match(r"^-[A-Za-z]+$", a) and "f" in a) for a in rest)
-        if has_separator:
+        if has_separator and sub == "checkout":
             paths = after_paths  # words before -- are branches or revisions
         if sub in ("clean", "restore") and not paths:
             paths = ["."]  # these commands act on the current folder when no path is given
