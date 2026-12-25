@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import subprocess
@@ -7,6 +8,9 @@ import unittest
 from pathlib import Path
 
 HOOK = Path(__file__).with_name("protect_paths.py")
+_spec = importlib.util.spec_from_file_location("protect_paths_hook", HOOK)
+hook = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(hook)
 
 # Bash commands that would change a protected path.
 BLOCKED_COMMANDS = [
@@ -56,6 +60,9 @@ BLOCKED_COMMANDS = [
     "curl -s https://example.com/x -o .env",
     "git checkout HEAD~1 -- migrations/001_init.sql",
     "git restore migrations/001_init.sql",
+    "git restore .",
+    "git checkout -- .",
+    "git clean -fd",
     "git rm migrations/001_init.sql",
     "git -C . mv migrations/001_init.sql migrations/001_a.sql",
     "find migrations -name '*.sql' -delete",
@@ -252,14 +259,44 @@ class ProtectPathsTests(unittest.TestCase):
         env = {**os.environ, "CLAUDE_PROJECT_DIR": str(self.project)}
         return subprocess.run([sys.executable, str(HOOK)], input=data, capture_output=True, text=True, env=env)
 
+    def reason(self, payload):
+        saved = os.environ.get("CLAUDE_PROJECT_DIR")
+        os.environ["CLAUDE_PROJECT_DIR"] = str(self.project)
+        try:
+            tool = payload["tool_name"]
+            if tool == "Bash":
+                return hook.shell_reason(payload["tool_input"].get("command", ""), str(self.project))
+            path = payload["tool_input"].get("file_path") or payload["tool_input"].get("path")
+            if isinstance(path, str) and path:
+                return hook.protected_reason(path.replace("\\", "/"), str(self.project))
+            return None
+        finally:
+            if saved is None:
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            else:
+                os.environ["CLAUDE_PROJECT_DIR"] = saved
+
     def assertBlocked(self, payload):
-        r = self.run_hook(payload)
-        self.assertEqual(r.returncode, 2, payload["tool_input"])
-        self.assertIn("Blocked by protect_paths hook:", r.stderr)
+        reason = self.reason(payload)
+        self.assertTrue(reason, payload["tool_input"])
+        self.assertIn("protected", reason)
 
     def assertAllowed(self, payload):
-        r = self.run_hook(payload)
-        self.assertEqual((r.returncode, r.stderr), (0, ""), payload["tool_input"])
+        self.assertIsNone(self.reason(payload), payload["tool_input"])
+
+    def test_real_hook_subprocess_blocks_and_allows(self):
+        for payload, code in (
+            (edit("migrations/001_init.sql"), 2),
+            (bash("git restore ."), 2),
+            (edit("shelvanta/cli.py"), 0),
+            (bash("cat migrations/001_init.sql"), 0),
+        ):
+            r = self.run_hook(payload)
+            self.assertEqual(r.returncode, code, payload["tool_input"])
+            if code == 2:
+                self.assertIn("Blocked by protect_paths hook:", r.stderr)
+            else:
+                self.assertEqual(r.stderr, "")
 
     def test_blocks_existing_migrations(self):
         for tool in ("Edit", "Write", "MultiEdit"):

@@ -585,6 +585,8 @@ class ShellCheck:
             args = args[1:]
         sub, rest = (args[0], args[1:]) if args else ("", [])
         paths = [a for a in rest if not a.startswith("-")]
+        if sub == "clean" and not paths:
+            paths = ["."]  # git clean with no path cleans the current folder
         short = "".join(a[1:] for a in rest if re.match(r"^-[A-Za-z]+$", a))
         index_only = (sub == "restore" and ("--staged" in rest or "S" in short)
                       and "--worktree" not in rest and "W" not in short)
@@ -592,8 +594,8 @@ class ShellCheck:
         if sub == "mv":
             self.copy("mv", rest, paths)
         elif sub in GIT_CHANGERS and not index_only and not new_branch:
-            for p in paths:  # a named folder counts with all that is in it
-                self.check(p, whole_tree=sub != "clean" and os.path.normpath(p) != ".")
+            for p in paths:  # a named folder, including ".", counts with all that is in it
+                self.check(p, whole_tree=True)
         self.cwd, self.lost = before
 
     def find(self, args):
