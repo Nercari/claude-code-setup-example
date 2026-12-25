@@ -584,6 +584,12 @@ class ShellCheck:
                 self.go(args[0][2:])
             args = args[1:]
         sub, rest = (args[0], args[1:]) if args else ("", [])
+        root = os.environ.get("CLAUDE_PROJECT_DIR") or self.cwd
+        before_sep = rest[:rest.index("--")] if "--" in rest else rest
+        if sub in GIT_CHANGERS and any(
+            a == "--pathspec-from-file" or a.startswith("--pathspec-from-file=") for a in before_sep
+        ):
+            raise Blocked("the command names a protected path and git --pathspec-from-file is not supported")
         paths, after_paths, after_sep, i = [], [], False, 0
         while i < len(rest):
             a = rest[i]
@@ -594,7 +600,7 @@ class ShellCheck:
             elif a == "--":
                 after_sep = True
                 i += 1
-            elif a in ("--exclude", "--pathspec-from-file") or re.match(r"^-[A-Za-z]*e$", a):
+            elif a == "--exclude" or re.match(r"^-[A-Za-z]*e$", a):
                 i += 2  # option value, not a path (-e, or clustered -dfe)
             elif a.startswith("-"):
                 i += 1
@@ -607,43 +613,40 @@ class ShellCheck:
         new_branch = sub == "checkout" and {"-b", "-B"} & set(rest)
         has_separator = "--" in rest
         force = any(a in ("-f", "--force") or (re.match(r"^-[A-Za-z]+$", a) and "f" in a) for a in rest)
-        if has_separator and sub == "checkout":
-            paths = after_paths  # words before -- are branches or revisions
-        if sub in ("clean", "restore") and not paths:
-            paths = ["."]  # these commands act on the current folder when no path is given
-        if sub == "checkout" and not new_branch:
+        if sub == "checkout":
             if has_separator:
-                if force and not after_paths:
-                    paths = ["."]
+                paths = after_paths  # words before -- are branches or revisions
+                if force and not paths:
+                    paths = [root]
             elif force:
-                paths = ["."]
+                paths = [root]
+        elif sub in ("clean", "restore") and not paths:
+            paths = ["."]  # these commands act on the current folder when no path is given
 
         def normalize(p):
             if not p.startswith(":"):
                 return p
-            root = os.environ.get("CLAUDE_PROJECT_DIR") or self.cwd
             if p.startswith(":/"):
-                suffix = p[2:]
-                return os.path.normpath(os.path.join(root, suffix)) if suffix else "."
+                suffix = p[2:].lstrip(":/")
+                return os.path.normpath(os.path.join(root, suffix)) if suffix else root
             if not p.startswith(":(") or ")" not in p:
-                raise Blocked(f"git pathspec magic is not supported: {p}")
+                raise Blocked(f"a protected path cannot use git pathspec magic: {p}")
             end = p.find(")")
             flags = p[2:end].split(",")
             unknown = [flag for flag in flags if flag not in ("top", "literal", "icase")]
             if unknown:
-                raise Blocked(f"git pathspec magic is not supported: {', '.join(unknown)}")
+                raise Blocked(f"a protected path cannot use git pathspec magic: {', '.join(unknown)}")
             base = root if "top" in flags else self.cwd
             suffix = p[end + 1:]
             if "icase" in flags:
                 suffix = suffix.lower()
             return os.path.normpath(os.path.join(base, suffix)) if suffix else base
 
-        paths = [normalize(p) for p in paths]
         if sub == "mv":
             self.copy("mv", rest, paths)
-        elif sub in GIT_CHANGERS and not index_only and not new_branch:
+        elif sub in GIT_CHANGERS and not index_only and not (new_branch and not force):
             for p in paths:  # a named folder, including ".", counts with all that is in it
-                self.check(p, whole_tree=True)
+                self.check(normalize(p), whole_tree=True)
         self.cwd, self.lost = before
 
     def find(self, args):
