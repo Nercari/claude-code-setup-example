@@ -594,8 +594,8 @@ class ShellCheck:
             elif a == "--":
                 after_sep = True
                 i += 1
-            elif a in ("-e", "--exclude", "--pathspec-from-file"):
-                i += 2  # option value, not a path
+            elif a in ("--exclude", "--pathspec-from-file") or re.match(r"^-[A-Za-z]*e$", a):
+                i += 2  # option value, not a path (-e, or clustered -dfe)
             elif a.startswith("-"):
                 i += 1
             else:
@@ -611,9 +611,27 @@ class ShellCheck:
             paths = after_paths  # words before -- are branches or revisions
         if sub in ("clean", "restore") and not paths:
             paths = ["."]  # these commands act on the current folder when no path is given
-        if sub == "checkout" and not new_branch and (force or (has_separator and not paths)):
-            paths = ["."]
-        paths = ["." if p in (":/", ":(top)") else p for p in paths]
+        if sub == "checkout" and not new_branch:
+            if has_separator:
+                if force and not after_paths:
+                    paths = ["."]
+            elif force:
+                paths = ["."]
+
+        def normalize(p):
+            if p == ":/" or p == ":(top)":
+                return "."
+            if p.startswith(":/"):
+                suffix = p[2:]
+            else:
+                match = re.match(r"^:\(top(?:,[^)]*)?\)(.*)$", p)
+                if not match:
+                    return p
+                suffix = match.group(1)
+            root = os.environ.get("CLAUDE_PROJECT_DIR") or self.cwd
+            return os.path.normpath(os.path.join(root, suffix)) if suffix else "."
+
+        paths = [normalize(p) for p in paths]
         if sub == "mv":
             self.copy("mv", rest, paths)
         elif sub in GIT_CHANGERS and not index_only and not new_branch:
