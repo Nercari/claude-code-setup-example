@@ -619,17 +619,24 @@ class ShellCheck:
                 paths = ["."]
 
         def normalize(p):
-            if p == ":/" or p == ":(top)":
-                return "."
+            if not p.startswith(":"):
+                return p
+            root = os.environ.get("CLAUDE_PROJECT_DIR") or self.cwd
             if p.startswith(":/"):
                 suffix = p[2:]
-            else:
-                match = re.match(r"^:\(top(?:,[^)]*)?\)(.*)$", p)
-                if not match:
-                    return p
-                suffix = match.group(1)
-            root = os.environ.get("CLAUDE_PROJECT_DIR") or self.cwd
-            return os.path.normpath(os.path.join(root, suffix)) if suffix else "."
+                return os.path.normpath(os.path.join(root, suffix)) if suffix else "."
+            if not p.startswith(":(") or ")" not in p:
+                raise Blocked(f"git pathspec magic is not supported: {p}")
+            end = p.find(")")
+            flags = p[2:end].split(",")
+            unknown = [flag for flag in flags if flag not in ("top", "literal", "icase")]
+            if unknown:
+                raise Blocked(f"git pathspec magic is not supported: {', '.join(unknown)}")
+            base = root if "top" in flags else self.cwd
+            suffix = p[end + 1:]
+            if "icase" in flags:
+                suffix = suffix.lower()
+            return os.path.normpath(os.path.join(base, suffix)) if suffix else base
 
         paths = [normalize(p) for p in paths]
         if sub == "mv":
