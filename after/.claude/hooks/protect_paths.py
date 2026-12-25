@@ -584,16 +584,22 @@ class ShellCheck:
                 self.go(args[0][2:])
             args = args[1:]
         sub, rest = (args[0], args[1:]) if args else ("", [])
+        if sub == "clean":
+            skip = {i + 1 for i, a in enumerate(rest[:-1]) if a in ("-e", "--exclude")}
+            rest = [a for i, a in enumerate(rest) if i not in skip]
         paths = [a for a in rest if not a.startswith("-")]
+        dry_run = sub == "clean" and any(a == "--dry-run" or re.match(r"^-[A-Za-df-z]*n", a) for a in rest)  # after e comes a pattern
+        if sub == "clean" and not dry_run:
+            paths.append(".")
         short = "".join(a[1:] for a in rest if re.match(r"^-[A-Za-z]+$", a))
         index_only = (sub == "restore" and ("--staged" in rest or "S" in short)
                       and "--worktree" not in rest and "W" not in short)
         new_branch = sub == "checkout" and {"-b", "-B"} & set(rest)
         if sub == "mv":
             self.copy("mv", rest, paths)
-        elif sub in GIT_CHANGERS and not index_only and not new_branch:
+        elif sub in GIT_CHANGERS and not index_only and not new_branch and not dry_run:
             for p in paths:  # a named folder counts with all that is in it
-                self.check(p, whole_tree=sub != "clean" and os.path.normpath(p) != ".")
+                self.check(p, whole_tree=True)
         self.cwd, self.lost = before
 
     def find(self, args):
