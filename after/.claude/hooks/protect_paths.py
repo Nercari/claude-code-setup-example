@@ -584,13 +584,33 @@ class ShellCheck:
                 self.go(args[0][2:])
             args = args[1:]
         sub, rest = (args[0], args[1:]) if args else ("", [])
-        paths = [a for a in rest if not a.startswith("-")]
-        if sub == "clean" and not paths:
-            paths = ["."]  # git clean with no path cleans the current folder
+        paths, after_sep, i = [], False, 0
+        while i < len(rest):
+            a = rest[i]
+            if after_sep:
+                paths.append(a)
+                i += 1
+            elif a == "--":
+                after_sep = True
+                i += 1
+            elif a in ("-e", "--exclude", "--pathspec-from-file"):
+                i += 2  # option value, not a path
+            elif a.startswith("-"):
+                i += 1
+            else:
+                paths.append(a)
+                i += 1
         short = "".join(a[1:] for a in rest if re.match(r"^-[A-Za-z]+$", a))
         index_only = (sub == "restore" and ("--staged" in rest or "S" in short)
                       and "--worktree" not in rest and "W" not in short)
         new_branch = sub == "checkout" and {"-b", "-B"} & set(rest)
+        has_separator = "--" in rest
+        force = any(a in ("-f", "--force") or (re.match(r"^-[A-Za-z]+$", a) and "f" in a) for a in rest)
+        if sub in ("clean", "restore") and not paths:
+            paths = ["."]  # these commands act on the current folder when no path is given
+        if sub == "checkout" and not new_branch and not has_separator and (not paths or force):
+            paths = ["."]
+        paths = ["." if p in (":/", ":(top)") else p for p in paths]
         if sub == "mv":
             self.copy("mv", rest, paths)
         elif sub in GIT_CHANGERS and not index_only and not new_branch:
